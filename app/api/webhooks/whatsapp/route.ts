@@ -1,5 +1,10 @@
-import { NextRequest, NextResponse } from 'next/server'
+import { NextRequest, NextResponse, after } from 'next/server'
 import { prisma } from '@/lib/db'
+import { verificarFirmaMeta, tokenVerificacionValido } from '@/lib/meta-signature'
+import type { Prisma } from '@prisma/client'
+import { buscarLeadPorTelefono, bloquearTelefono, telefonoInternacional } from '@/lib/telefono'
+import { asignarAsesorAutomatico } from '@/lib/asignacion'
+import { notify } from '@/lib/notifications'
 
 // Webhook verification (GET)
 export async function GET(req: NextRequest) {
@@ -8,96 +13,176 @@ export async function GET(req: NextRequest) {
   const token = searchParams.get('hub.verify_token')
   const challenge = searchParams.get('hub.challenge')
 
-  // El verify token es a nivel de App de Meta (un solo webhook para todas las
-  // líneas), así que basta con que coincida con cualquiera de las configuradas.
+  // El verify token es a nivel de App de Meta (un solo webhook para todas las líneas):
+  // vale el de la variable de entorno o el de cualquier línea configurada, nunca el valor
+  // por defecto del esquema, que es público.
   const configs = await prisma.whatsAppConfig.findMany({ select: { verifyToken: true } })
-  const validTokens = new Set([...configs.map(c => c.verifyToken), 'wh_verify_token'])
+  const deLineas = configs.map(c => c.verifyToken).filter(t => t && t !== 'wh_verify_token')
+  const valido = tokenVerificacionValido(token, 'WHATSAPP_VERIFY_TOKEN') || (!!token && deLineas.includes(token))
 
-  if (mode === 'subscribe' && token && validTokens.has(token)) {
+  if (mode === 'subscribe' && valido) {
     return new NextResponse(challenge, { status: 200 })
   }
   return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 }
 
+type Referral = {
+  source_url?: string
+  source_id?: string
+  source_type?: string
+  headline?: string
+  ctwa_clid?: string
+}
+
+type WhatsAppPayload = {
+  object?: string
+  entry?: Array<{
+    changes?: Array<{
+      value?: {
+        metadata?: { phone_number_id?: string }
+        contacts?: Array<{ wa_id?: string; profile?: { name?: string } }>
+        messages?: Array<{
+          id: string
+          from: string
+          type: string
+          text?: { body: string }
+          timestamp: string
+          referral?: Referral
+        }>
+      }
+    }>
+  }>
+}
+
 // Incoming messages (POST)
 export async function POST(req: NextRequest) {
-  const body = await req.json() as {
-    object?: string
-    entry?: Array<{
-      changes?: Array<{
-        value?: {
-          metadata?: { phone_number_id?: string }
-          messages?: Array<{
-            id: string
-            from: string
-            type: string
-            text?: { body: string }
-            timestamp: string
-          }>
-        }
-      }>
-    }>
+  const raw = await req.text()
+  const firma = verificarFirmaMeta(raw, req.headers.get('x-hub-signature-256'))
+  if (!firma.ok) {
+    console.warn('[WhatsApp Webhook] Rechazado:', firma.motivo)
+    return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+  }
+
+  let body: WhatsAppPayload
+  try {
+    body = JSON.parse(raw)
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 })
   }
 
   if (body.object !== 'whatsapp_business_account') {
     return NextResponse.json({ ok: true })
   }
 
-  const entries = body.entry ?? []
-  for (const entry of entries) {
-    const changes = entry.changes ?? []
-    for (const change of changes) {
+  // Meta espera un 200 rápido. after() mantiene viva la función hasta terminar el proceso
+  // (una promesa suelta puede cortarse en Vercel al enviar la respuesta).
+  after(() => procesarMensajes(body).catch(e => console.error('[WhatsApp Webhook] Error procesando:', e)))
+  return NextResponse.json({ ok: true })
+}
+
+async function procesarMensajes(body: WhatsAppPayload) {
+  for (const entry of body.entry ?? []) {
+    for (const change of entry.changes ?? []) {
       const phoneNumberId = change.value?.metadata?.phone_number_id
       const receivingConfig = phoneNumberId
         ? await prisma.whatsAppConfig.findUnique({ where: { phoneNumberId } })
         : null
+      const contactos = change.value?.contacts ?? []
 
-      const messages = change.value?.messages ?? []
-      for (const msg of messages) {
-        const fromPhone = msg.from // e.g. "50760001234"
-        const content = msg.type === 'text' ? (msg.text?.body ?? '') : `[${msg.type}]`
-
-        // Match lead by phone
-        const allLeads = await prisma.lead.findMany({
-          where: { phone: { not: '' } },
-          select: { id: true, phone: true },
-        })
-
-        const lead = allLeads.find(l => {
-          const normalized = l.phone.replace(/[\s\-()+ ]/g, '')
-          return normalized === fromPhone || normalized.endsWith(fromPhone)
-        })
-
-        if (!lead) continue
-
-        // Avoid duplicate
+      for (const msg of change.value?.messages ?? []) {
+        // Evitar duplicados (Meta reintenta envíos)
         const existing = await prisma.whatsAppMessage.findUnique({ where: { waMsgId: msg.id } })
         if (existing) continue
 
-        await prisma.whatsAppMessage.create({
-          data: {
-            leadId: lead.id,
-            agentId: receivingConfig?.agentId ?? null,
-            direction: 'INBOUND',
-            content,
-            type: msg.type,
-            status: 'RECEIVED',
-            waMsgId: msg.id,
-          },
+        const content = msg.type === 'text' ? (msg.text?.body ?? '') : `[${msg.type}]`
+        const nombrePerfil = contactos.find(c => c.wa_id === msg.from)?.profile?.name?.trim()
+
+        // Buscar o crear el lead bajo un bloqueo por teléfono (evita leads duplicados).
+        const { lead, esNuevo } = await prisma.$transaction(async tx => {
+          await bloquearTelefono(tx, msg.from)
+          const existente = await buscarLeadPorTelefono(msg.from, tx)
+          if (existente) return { lead: existente, esNuevo: false }
+          const creado = await crearLeadDesdeWhatsApp(tx, msg.from, nombrePerfil, msg.referral, receivingConfig?.agentId ?? null)
+          return { lead: creado, esNuevo: true }
         })
 
-        // Notification
-        await prisma.notification.create({
-          data: {
+        if (esNuevo) await avisarLeadNuevo(lead, msg.referral)
+
+        try {
+          await prisma.whatsAppMessage.create({
+            data: {
+              leadId: lead.id,
+              agentId: receivingConfig?.agentId ?? null,
+              direction: 'INBOUND',
+              content,
+              type: msg.type,
+              status: 'RECEIVED',
+              waMsgId: msg.id,
+            },
+          })
+        } catch (e) {
+          // Dos entregas simultáneas del mismo mensaje: la segunda choca con waMsgId único.
+          if ((e as { code?: string })?.code === 'P2002') continue
+          throw e
+        }
+
+        if (!esNuevo) {
+          await notify({
             type: 'NEW_LEAD',
             title: '💬 Mensaje WhatsApp recibido',
-            message: `${content.slice(0, 60)}`,
+            message: content.slice(0, 60),
             leadId: lead.id,
-          },
-        })
+          })
+        }
       }
     }
   }
+}
 
-  return NextResponse.json({ ok: true })
+async function crearLeadDesdeWhatsApp(
+  tx: Prisma.TransactionClient,
+  from: string,
+  nombrePerfil: string | undefined,
+  referral: Referral | undefined,
+  agenteDeLaLinea: string | null,
+) {
+  const [firstName, ...resto] = (nombrePerfil || 'Contacto WhatsApp').split(/\s+/)
+  const desdeAnuncio = referral?.source_type === 'ad'
+  const agentId = agenteDeLaLinea ?? (await asignarAsesorAutomatico(null, tx))
+
+  const lead = await tx.lead.create({
+    data: {
+      firstName,
+      lastName: resto.join(' '),
+      phone: telefonoInternacional(from),
+      source: desdeAnuncio ? 'META' : 'WHATSAPP',
+      stage: 'NUEVO',
+      agentId,
+      utmSource: desdeAnuncio ? 'meta' : null,
+      utmMedium: desdeAnuncio ? 'click_to_whatsapp' : null,
+      utmCampaign: desdeAnuncio ? (referral?.source_id ?? null) : null,
+    },
+    select: { id: true, agentId: true, projectId: true, firstName: true, lastName: true },
+  })
+
+  await tx.activity.create({
+    data: { leadId: lead.id, type: 'NOTA', description: `Lead creado automáticamente al recibir un WhatsApp de un número nuevo. Origen: ${describirOrigen(referral)}.` },
+  })
+  return lead
+}
+
+function describirOrigen(referral: Referral | undefined) {
+  return referral?.source_type === 'ad'
+    ? `Anuncio que abre WhatsApp${referral?.headline ? ` («${referral.headline}»)` : ''}${referral?.source_id ? ` · anuncio ${referral.source_id}` : ''}${referral?.source_url ? ` · ${referral.source_url}` : ''}`
+    : 'Escribió directamente por WhatsApp'
+}
+
+async function avisarLeadNuevo(lead: { id: string; firstName?: string; lastName?: string }, referral: Referral | undefined) {
+  const desdeAnuncio = referral?.source_type === 'ad'
+  await notify({
+    type: 'NEW_LEAD',
+    title: '💬 Nuevo lead por WhatsApp',
+    message: `${lead.firstName ?? ''} ${lead.lastName ?? ''}`.trim() + (desdeAnuncio ? ' — desde un anuncio' : ''),
+    leadId: lead.id,
+  })
 }

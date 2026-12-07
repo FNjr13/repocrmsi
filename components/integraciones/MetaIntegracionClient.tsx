@@ -459,7 +459,6 @@ export default function MetaIntegracionClient({
   const [showConnect, setShowConnect] = useState(false)
   const [testLoading, setTestLoading] = useState<string | null>(null)
 
-  const VERIFY_TOKEN = 'plataforma-vm-meta-2024-secret'
   const webhookUrl = typeof window !== 'undefined'
     ? `${window.location.origin}/api/webhooks/meta`
     : '/api/webhooks/meta'
@@ -646,14 +645,11 @@ export default function MetaIntegracionClient({
 
           <div>
             <p className="text-gray-500 text-xs mb-2">2. Token de verificación (en Meta, campo &quot;Verify Token&quot;):</p>
-            <div className="flex items-center gap-2 bg-gray-900 border border-gray-700 rounded-xl px-4 py-3">
-              <code className="text-amber-400 text-sm flex-1">{VERIFY_TOKEN}</code>
-              <button
-                onClick={() => navigator.clipboard.writeText(VERIFY_TOKEN)}
-                className="text-gray-400 hover:text-gray-200 flex-shrink-0 text-xs"
-              >
-                Copiar
-              </button>
+            <div className="bg-gray-900 border border-gray-700 rounded-xl px-4 py-3">
+              <p className="text-gray-300 text-sm">
+                Usa el valor de la variable <code className="text-amber-400">META_VERIFY_TOKEN</code> configurada en Vercel.
+                Por seguridad no se muestra aquí.
+              </p>
             </div>
           </div>
 

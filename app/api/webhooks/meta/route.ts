@@ -1,7 +1,9 @@
-import { NextRequest, NextResponse } from 'next/server'
+import { NextRequest, NextResponse, after } from 'next/server'
 import { prisma } from '@/lib/db'
+import { verificarFirmaMeta, tokenVerificacionValido } from '@/lib/meta-signature'
+import { buscarLeadPorTelefono } from '@/lib/telefono'
+import { asignarAsesorAutomatico } from '@/lib/asignacion'
 
-const VERIFY_TOKEN = process.env.META_VERIFY_TOKEN || 'plataforma-vm-meta-2024-secret'
 const API_VERSION = process.env.META_API_VERSION || 'v19.0'
 
 // ─────────────────────────────────────────────────────────────────
@@ -14,12 +16,13 @@ export async function GET(req: NextRequest) {
   const token = searchParams.get('hub.verify_token')
   const challenge = searchParams.get('hub.challenge')
 
-  if (mode === 'subscribe' && token === VERIFY_TOKEN) {
+  // Solo desde variables de entorno: el repositorio no debe contener un token por defecto.
+  if (mode === 'subscribe' && tokenVerificacionValido(token, 'META_VERIFY_TOKEN')) {
     console.log('[Meta Webhook] Verificación exitosa')
     return new Response(challenge, { status: 200 })
   }
 
-  console.warn('[Meta Webhook] Verificación fallida', { mode, token })
+  console.warn('[Meta Webhook] Verificación fallida', { mode })
   return new Response('Forbidden', { status: 403 })
 }
 
@@ -27,16 +30,23 @@ export async function GET(req: NextRequest) {
 // POST — Recepción de leads desde Meta Lead Ads (Instagram/Facebook)
 // ─────────────────────────────────────────────────────────────────
 export async function POST(req: NextRequest) {
-  let body: MetaWebhookPayload
+  const raw = await req.text()
+  const firma = verificarFirmaMeta(raw, req.headers.get('x-hub-signature-256'))
+  if (!firma.ok) {
+    console.warn('[Meta Webhook] Rechazado:', firma.motivo)
+    return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+  }
 
+  let body: MetaWebhookPayload
   try {
-    body = await req.json()
+    body = JSON.parse(raw)
   } catch {
     return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 })
   }
 
-  // Meta siempre espera un 200 rápido — procesamos en background
-  procesarLeadsMeta(body).catch(e => console.error('[Meta] Error procesando leads:', e))
+  // Meta siempre espera un 200 rápido. after() mantiene viva la función hasta terminar
+  // (una promesa suelta puede cortarse en Vercel al enviar la respuesta).
+  after(() => procesarLeadsMeta(body).catch(e => console.error('[Meta] Error procesando leads:', e)))
 
   return NextResponse.json({ ok: true }, { status: 200 })
 }
@@ -95,15 +105,12 @@ async function procesarLeadsMeta(body: MetaWebhookPayload) {
         // Parsear campos del formulario
         const parsed = parsearCamposFormulario(leadData.field_data || [])
 
-        // Detectar duplicado por teléfono o email
-        const duplicate = await prisma.lead.findFirst({
-          where: {
-            OR: [
-              parsed.phone ? { phone: parsed.phone } : {},
-              parsed.email ? { email: parsed.email } : {},
-            ].filter(c => Object.keys(c).length > 0),
-          },
-        })
+        // Detectar duplicado por teléfono (en cualquier formato) o email
+        const duplicate =
+          (await buscarLeadPorTelefono(parsed.phone)) ??
+          (parsed.email
+            ? await prisma.lead.findFirst({ where: { email: { equals: parsed.email, mode: 'insensitive' } }, select: { id: true } })
+            : null)
 
         if (duplicate) {
           await prisma.metaLeadLog.update({
@@ -334,41 +341,6 @@ function detectarFinanciamiento(parsed: ParsedLead): string | null {
   if (textoCompleto.includes('financiado') || textoCompleto.includes('financiamiento') || textoCompleto.includes('cuotas')) return 'FINANCIADO'
 
   return null
-}
-
-// ─────────────────────────────────────────────────────────────────
-// Auto-asignación de asesor (round-robin por menos leads activos)
-// ─────────────────────────────────────────────────────────────────
-async function asignarAsesorAutomatico(projectId: string | null): Promise<string | null> {
-  const agents = await prisma.agent.findMany({
-    where: { isActive: true },
-    include: {
-      leads: {
-        where: { stage: { notIn: ['GANADO', 'PERDIDO'] } },
-        select: { id: true, projectId: true },
-      },
-    },
-    orderBy: { name: 'asc' },
-  })
-
-  if (agents.length === 0) return null
-
-  // Si hay proyecto, priorizar agentes que ya tienen leads en ese proyecto
-  if (projectId) {
-    const agentesDelProyecto = agents.filter(a =>
-      a.leads.some(l => l.projectId === projectId)
-    )
-    if (agentesDelProyecto.length > 0) {
-      // El que tiene menos leads activos en el proyecto
-      return agentesDelProyecto.sort((a, b) =>
-        a.leads.filter(l => l.projectId === projectId).length -
-        b.leads.filter(l => l.projectId === projectId).length
-      )[0].id
-    }
-  }
-
-  // Round-robin general: el agente con menos leads activos
-  return agents.sort((a, b) => a.leads.length - b.leads.length)[0].id
 }
 
 // ─────────────────────────────────────────────────────────────────
