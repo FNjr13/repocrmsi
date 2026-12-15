@@ -2,8 +2,7 @@ import type { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/db'
 
 // Solo se asignan leads a personas del equipo de ventas, no a gerencia, analítica ni apoyo.
-// Las listas por proyecto (por ejemplo Alexa y Estefi para Altos de Casa Mía) llegan con la
-// configuración de Victoria en F1.
+// Si el proyecto tiene una lista de asesores (configuración del asistente), se reparte solo entre ellos.
 const ROLES_NO_ASIGNABLES = ['GERENCIA', 'DIRECCIÓN', 'DIRECCION', 'ANALÍTICA', 'ANALITICA', 'COMMUNITY', 'OPERATIVO']
 
 /**
@@ -32,6 +31,13 @@ export async function asignarAsesorAutomatico(
   if (agents.length === 0) return null
 
   if (projectId) {
+    const lista = (await db.agentProjectConfig.findUnique({ where: { projectId }, select: { advisorIds: true } }))?.advisorIds ?? []
+    const elegidos = todos.filter(a => lista.includes(a.id))
+    if (elegidos.length > 0) {
+      const delProyecto = (a: (typeof elegidos)[number]) => a.leads.filter(l => l.projectId === projectId).length
+      return elegidos.sort((a, b) => delProyecto(a) - delProyecto(b) || a.leads.length - b.leads.length)[0].id
+    }
+
     const delProyecto = (a: (typeof agents)[number]) => a.leads.filter(l => l.projectId === projectId).length
     const conProyecto = agents.filter(a => delProyecto(a) > 0)
     if (conProyecto.length > 0) {

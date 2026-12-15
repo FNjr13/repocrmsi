@@ -5,6 +5,10 @@ import type { Prisma } from '@prisma/client'
 import { buscarLeadPorTelefono, bloquearTelefono, telefonoInternacional } from '@/lib/telefono'
 import { asignarAsesorAutomatico } from '@/lib/asignacion'
 import { notify } from '@/lib/notifications'
+import { alRecibirMensaje } from '@/lib/agente/flujo'
+
+// El asistente espera unos segundos y luego redacta o responde: la función debe poder durar más.
+export const maxDuration = 300
 
 // Webhook verification (GET)
 export async function GET(req: NextRequest) {
@@ -81,12 +85,20 @@ export async function POST(req: NextRequest) {
 }
 
 async function procesarMensajes(body: WhatsAppPayload) {
+  const leadsConMensaje = new Set<string>()
   for (const entry of body.entry ?? []) {
     for (const change of entry.changes ?? []) {
       const phoneNumberId = change.value?.metadata?.phone_number_id
       const receivingConfig = phoneNumberId
         ? await prisma.whatsAppConfig.findUnique({ where: { phoneNumberId } })
         : null
+      // Si esta línea atiende un proyecto con asistente, los leads nuevos quedan en ese proyecto.
+      const agenteDeLaLinea = phoneNumberId
+        ? await prisma.agentProjectConfig.findUnique({ where: { whatsappLineId: phoneNumberId }, select: { projectId: true, mode: true, enabled: true } })
+        : null
+      const proyectoDeLaLinea = agenteDeLaLinea?.projectId ?? null
+      // En modo automático el asistente atiende primero: la asesora se asigna cuando le pasa el lead.
+      const atiendeElAsistente = !!agenteDeLaLinea?.enabled && agenteDeLaLinea.mode === 'AUTOMATICO'
       const contactos = change.value?.contacts ?? []
 
       for (const msg of change.value?.messages ?? []) {
@@ -101,8 +113,13 @@ async function procesarMensajes(body: WhatsAppPayload) {
         const { lead, esNuevo } = await prisma.$transaction(async tx => {
           await bloquearTelefono(tx, msg.from)
           const existente = await buscarLeadPorTelefono(msg.from, tx)
-          if (existente) return { lead: existente, esNuevo: false }
-          const creado = await crearLeadDesdeWhatsApp(tx, msg.from, nombrePerfil, msg.referral, receivingConfig?.agentId ?? null)
+          if (existente) {
+            if (!existente.projectId && proyectoDeLaLinea) {
+              await tx.lead.update({ where: { id: existente.id }, data: { projectId: proyectoDeLaLinea } })
+            }
+            return { lead: existente, esNuevo: false }
+          }
+          const creado = await crearLeadDesdeWhatsApp(tx, msg.from, nombrePerfil, msg.referral, receivingConfig?.agentId ?? null, proyectoDeLaLinea, atiendeElAsistente)
           return { lead: creado, esNuevo: true }
         })
 
@@ -134,9 +151,13 @@ async function procesarMensajes(body: WhatsAppPayload) {
             leadId: lead.id,
           })
         }
+
+        leadsConMensaje.add(lead.id)
       }
     }
   }
+  // Si el proyecto tiene el asistente activo, atiende a cada lead una sola vez (aunque mande varios mensajes).
+  await Promise.all([...leadsConMensaje].map(id => alRecibirMensaje(id)))
 }
 
 async function crearLeadDesdeWhatsApp(
@@ -145,10 +166,12 @@ async function crearLeadDesdeWhatsApp(
   nombrePerfil: string | undefined,
   referral: Referral | undefined,
   agenteDeLaLinea: string | null,
+  projectId: string | null,
+  sinAsignar = false,
 ) {
   const [firstName, ...resto] = (nombrePerfil || 'Contacto WhatsApp').split(/\s+/)
   const desdeAnuncio = referral?.source_type === 'ad'
-  const agentId = agenteDeLaLinea ?? (await asignarAsesorAutomatico(null, tx))
+  const agentId = agenteDeLaLinea ?? (sinAsignar ? null : await asignarAsesorAutomatico(projectId, tx))
 
   const lead = await tx.lead.create({
     data: {
@@ -158,6 +181,7 @@ async function crearLeadDesdeWhatsApp(
       source: desdeAnuncio ? 'META' : 'WHATSAPP',
       stage: 'NUEVO',
       agentId,
+      projectId,
       utmSource: desdeAnuncio ? 'meta' : null,
       utmMedium: desdeAnuncio ? 'click_to_whatsapp' : null,
       utmCampaign: desdeAnuncio ? (referral?.source_id ?? null) : null,

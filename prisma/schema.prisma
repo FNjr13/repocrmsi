@@ -41,6 +41,7 @@ model Project {
   brokerProjects    BrokerProject[]
   changelogs        ProjectChangelog[]
   manualCommissions ManualCommission[]
+  agentConfig       AgentProjectConfig?
 }
 
 model ProjectChangelog {
@@ -184,6 +185,8 @@ model Lead {
   sequenceEnrollments LeadSequenceEnrollment[]
   bankQualification   BankQualification?
   documents           Document[]
+  agentConversation   AgentConversation?
+  agentSuggestions    AgentSuggestion[]
 }
 
 // ─── WhatsApp Business API ────────────────────────────────────────────────────
@@ -216,6 +219,7 @@ model WhatsAppMessage {
   mediaUrl  String?
   status    String   @default("SENT") // SENT, DELIVERED, READ, FAILED
   waMsgId   String?  @unique
+  author    String?  // HUMANO, AGENTE (solo salientes; null = histórico)
   createdAt DateTime @default(now())
 
   lead  Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
@@ -669,4 +673,111 @@ model ChatMessage {
 
   room   ChatRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)
   sender Agent    @relation(fields: [senderId], references: [id], onDelete: Cascade)
+}
+
+// ─── Agente de prospección (asistente virtual por proyecto) ───────────────────
+// Modo copiloto: el agente redacta, un asesor aprueba cada mensaje antes de enviarlo.
+
+model AgentProjectConfig {
+  id               String   @id @default(cuid())
+  projectId        String   @unique
+  agentName        String   @default("Asistente") // nombre con que se presenta el asistente virtual
+  enabled          Boolean  @default(false)
+  mode             String   @default("COPILOTO")  // COPILOTO: un asesor aprueba cada respuesta · AUTOMATICO: responde solo, deriva o aparta
+  company          String?
+  formality        String   @default("usted")     // usted | tu
+  whatsappLineId   String?  @unique               // phoneNumberId de la línea que atiende este proyecto
+  advisorIds       String[]                       // asesores que reciben los leads de este proyecto
+  knowledge        String   @default("")          // ficha del proyecto (Markdown) aprobada por el equipo
+  commercial       Json?                          // modelos, precios, inventario, financiamiento (para el cotizador)
+  documents        String[]                       // (antiguo) nombres de documentos; reemplazado por resources
+  resources        Json?                          // recursos que el asistente puede enviar: archivos (PDF), ubicación, enlaces
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  project        Project              @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  knowledgeItems AgentKnowledgeItem[]
+  evalRuns       AgentEvalRun[]
+}
+
+// Aprendizaje supervisado: nada entra al conocimiento del agente sin aprobación.
+model AgentKnowledgeItem {
+  id           String    @id @default(cuid())
+  configId     String
+  kind         String    @default("NOTA")      // NOTA, CORRECCION
+  title        String
+  content      String
+  status       String    @default("PENDIENTE") // PENDIENTE, APROBADO, RECHAZADO
+  sourceLeadId String?
+  createdBy    String?
+  reviewedBy   String?
+  reviewedAt   DateTime?
+  createdAt    DateTime  @default(now())
+
+  config AgentProjectConfig @relation(fields: [configId], references: [id], onDelete: Cascade)
+
+  @@index([configId, status])
+}
+
+// Lo que el agente sabe de cada lead: lo único que escribe en el CRM.
+model AgentConversation {
+  id           String   @id @default(cuid())
+  leadId       String   @unique
+  projectId    String?
+  status       String   @default("ACTIVA") // ACTIVA, SEGUIMIENTO, DERIVADA, DESCARTADA
+  automatic    Boolean  @default(false)    // true: el asistente atiende solo (modo automático) hasta derivar o apartar
+  autoReplies  Int      @default(0)        // respuestas que el asistente envió solo
+  closedAt     DateTime?                   // cuándo pasó a un asesor o se apartó
+  closedBy     String?                     // "Asistente" o el nombre de quien tomó el control / rescató
+  closedReason String?
+  language     String?
+  temperature  String?  // caliente, tibio, frio, basura, sin_datos
+  score        Int?
+  qualification Json?
+  summary      String?
+  nextStep     String?
+  missingData  String[]
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  lead Lead @relation(fields: [leadId], references: [id], onDelete: Cascade)
+}
+
+model AgentSuggestion {
+  id            String    @id @default(cuid())
+  leadId        String
+  inboundMsgId  String?
+  draft         String
+  status        String    @default("PENDIENTE") // PENDIENTE, ENVIADA, EDITADA, AUTOMATICA (la envió el asistente solo), DESCARTADA, REEMPLAZADA, ERROR
+  finalText     String?
+  attachments   String[]                         // ids de recursos que el asistente propone enviar con el mensaje
+  error         String?
+  toolCalls     Json?
+  usage         Json?
+  model         String?
+  reviewedBy    String?
+  reviewedAt    DateTime?
+  createdAt     DateTime  @default(now())
+
+  lead Lead @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  @@index([leadId, status])
+  @@index([status, createdAt])
+}
+
+// Exámenes de calidad: conversaciones de prueba con reglas que el asistente debe cumplir.
+model AgentEvalRun {
+  id        String   @id @default(cuid())
+  configId  String
+  passed    Int
+  total     Int
+  results   Json
+  model     String?
+  usage     Json?
+  runBy     String?
+  createdAt DateTime @default(now())
+
+  config AgentProjectConfig @relation(fields: [configId], references: [id], onDelete: Cascade)
+
+  @@index([configId, createdAt])
 }

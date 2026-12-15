@@ -4,6 +4,7 @@ import { verifySessionToken, SESSION_COOKIE_NAME } from '@/lib/auth'
 
 function isPublic(pathname: string, method: string): boolean {
   if (pathname === '/login') return true
+  if (pathname.startsWith('/material/')) return true // archivos que el asistente envía por WhatsApp (brochures)
   if (pathname.startsWith('/forms/')) return true // formulario público con QR
   if (pathname.startsWith('/portal/')) return true // portal del cliente/reserva
   if (pathname.startsWith('/api/auth/')) return true

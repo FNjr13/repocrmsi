@@ -1,6 +1,7 @@
 'use client'
 
 import { useState, useEffect, useRef, useCallback } from 'react'
+import AsistentePanel from './AsistentePanel'
 
 interface WaMessage {
   id: string
@@ -10,6 +11,7 @@ interface WaMessage {
   type: string
   status: string
   waMsgId: string
+  author?: string | null
   createdAt: string
 }
 
@@ -28,6 +30,7 @@ export default function WhatsAppChat({ leadId, leadName }: { leadId: string; lea
   const [loading, setLoading] = useState(true)
   const [showQuick, setShowQuick] = useState(false)
   const [configured, setConfigured] = useState(true)
+  const [refresco, setRefresco] = useState(0)
   const bottomRef = useRef<HTMLDivElement>(null)
 
   const load = useCallback(async () => {
@@ -38,6 +41,7 @@ export default function WhatsAppChat({ leadId, leadName }: { leadId: string; lea
         setMessages(data)
       }
     } finally {
+      setRefresco(n => n + 1)
       setLoading(false)
     }
   }, [leadId])
@@ -195,6 +199,7 @@ export default function WhatsAppChat({ leadId, leadName }: { leadId: string; lea
                     >
                       <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">{m.content}</p>
                       <div className={`flex items-center gap-1 mt-1 justify-end ${m.direction === 'OUTBOUND' ? 'text-green-100' : 'text-gray-400'}`}>
+                        {m.author === 'AGENTE' && <span className="text-[10px]" title="Redactado por el asistente virtual y aprobado por un asesor">🤖</span>}
                         <span className="text-[10px]">{formatTime(m.createdAt)}</span>
                         {m.direction === 'OUTBOUND' && (
                           <span className="text-[10px]">
@@ -211,6 +216,8 @@ export default function WhatsAppChat({ leadId, leadName }: { leadId: string; lea
         )}
         <div ref={bottomRef} />
       </div>
+
+      <AsistentePanel leadId={leadId} refresco={refresco} onEnviado={() => void load()} />
 
       {/* Quick replies */}
       {showQuick && (
